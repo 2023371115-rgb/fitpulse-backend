@@ -180,6 +180,7 @@ NGINX
 IP=$(curl -s -m 3 -H "X-aws-ec2-metadata-token: $(curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
 [ -n "$DOMAIN" ] || { [ -n "$IP" ] && DOMAIN="${IP//./-}.sslip.io"; }
 CERT_DIR="/etc/letsencrypt/live/${DOMAIN:-none}"
+NGINX_VERSION=$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9.]*\).*#\1#p')
 
 write_nginx() {
   {
@@ -191,8 +192,15 @@ write_nginx() {
     echo "}"
     if [ -n "$DOMAIN" ] && [ -f "$CERT_DIR/fullchain.pem" ]; then
       echo "server {"
-      echo "    listen 443 ssl http2;"
-      echo "    listen [::]:443 ssl http2;"
+      # nginx 1.25.1+ usa la directiva "http2 on"; Ubuntu 24.04 trae 1.24.
+      if [ "$(printf '%s\n' 1.25.1 "$NGINX_VERSION" | sort -V | head -n1)" = 1.25.1 ]; then
+        echo "    listen 443 ssl;"
+        echo "    listen [::]:443 ssl;"
+        echo "    http2 on;"
+      else
+        echo "    listen 443 ssl http2;"
+        echo "    listen [::]:443 ssl http2;"
+      fi
       echo "    server_name $DOMAIN;"
       echo "    ssl_certificate $CERT_DIR/fullchain.pem;"
       echo "    ssl_certificate_key $CERT_DIR/privkey.pem;"
