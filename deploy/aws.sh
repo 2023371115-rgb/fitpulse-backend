@@ -6,12 +6,17 @@
 # Deja en la misma instancia:
 #   - MariaDB (compatible con MySQL) con la base "fitpulse_cloud"
 #   - API Node.js + Express como servicio systemd (fitpulse-api, puerto 3000 interno)
-#   - Web Angular compilada, servida por nginx en el puerto 80
+#   - Web Angular compilada, servida por nginx en los puertos 80 (HTTP) y 443 (HTTPS)
 #   - nginx reenvía /api y /uploads a la API
+#   - Certificado HTTPS gratuito de Let's Encrypt para <ip-con-guiones>.sslip.io (o DOMAIN=tu.dominio)
+#     El navegador solo registra el service worker de la PWA (modo sin conexión e
+#     instalación) en HTTPS, por eso la web se sirve también en el puerto 443.
 # Se puede volver a correr cuantas veces sea: actualiza el código y conserva datos y contraseñas.
 set -euo pipefail
 
 BRANCH="${BRANCH:-main}"
+DOMAIN="${DOMAIN:-}"   # vacío: se usa <ip-con-guiones>.sslip.io
+HTTPS="${HTTPS:-1}"    # HTTPS=0 para no pedir certificado
 WEB_BRANCH="${WEB_BRANCH:-$BRANCH}"
 GH="https://github.com/2023371115-rgb"
 APP=/opt/fitpulse
@@ -27,11 +32,11 @@ export DEBIAN_FRONTEND=noninteractive
 # leería el resto del script como respuesta.
 export NG_CLI_ANALYTICS=false CI=true
 
-log "1/8 Deteniendo la versión anterior (si existe)"
+log "1/9 Deteniendo la versión anterior (si existe)"
 # La primera versión de prueba corría como servicio "fitpulse" en el puerto 80.
 systemctl disable --now fitpulse 2>/dev/null || true
 
-log "2/8 Memoria swap de 1 GB (compilar Angular en una t3.micro)"
+log "2/9 Memoria swap de 1 GB (compilar Angular en una t3.micro)"
 FREE_MB=$(df -Pm / | awk 'NR==2 {print $4}')
 echo "Espacio libre en disco: ${FREE_MB} MB"
 NEED_MB=1800; swapon --show | grep -q /swapfile && NEED_MB=1100   # la swap ya ocupa su espacio
@@ -41,13 +46,13 @@ if ! swapon --show | grep -q /swapfile; then
   grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
 fi
 
-log "3/8 Paquetes: Node.js, MariaDB, nginx, git"
+log "3/9 Paquetes: Node.js, MariaDB, nginx, git"
 apt-get update -qq </dev/null
-apt-get install -y -qq nodejs npm mariadb-server nginx git curl >/dev/null </dev/null
+apt-get install -y -qq nodejs npm mariadb-server nginx git curl certbot >/dev/null </dev/null
 systemctl enable --now mariadb nginx >/dev/null
 node -v
 
-log "4/8 Credenciales (se generan una sola vez)"
+log "4/9 Credenciales (se generan una sola vez)"
 mkdir -p /etc/fitpulse && chmod 700 /etc/fitpulse
 if [ ! -f "$SECRETS" ]; then
   cat > "$SECRETS" <<EOV
@@ -64,7 +69,7 @@ mysql -e "CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLA
           ALTER USER '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASSWORD';
           GRANT ALL ON \`$DB_NAME\`.* TO '$DB_USER'@'localhost'; FLUSH PRIVILEGES;"
 
-log "5/8 Código desde GitHub (rama $BRANCH)"
+log "5/9 Código desde GitHub (rama $BRANCH)"
 id fitpulse >/dev/null 2>&1 || useradd -r -m -d "$APP" -s /usr/sbin/nologin fitpulse
 mkdir -p "$APP"
 # El código pertenece al usuario "fitpulse" y el script corre como root: Git lo permite solo así.
@@ -80,7 +85,7 @@ fetch() { # repo rama destino
 fetch fitpulse-backend "$BRANCH" "$APP/backend" </dev/null
 fetch fitpulse-frontend "$WEB_BRANCH" "$APP/frontend" </dev/null
 
-log "6/8 API (Node.js + Express)"
+log "6/9 API (Node.js + Express)"
 cd "$APP/backend"
 cat > .env <<EOV
 PORT=3000
@@ -130,7 +135,7 @@ systemctl daemon-reload
 systemctl enable fitpulse-api >/dev/null
 systemctl restart fitpulse-api
 
-log "7/8 Web (Angular) — compilando, tarda unos minutos"
+log "7/9 Web (Angular) — compilando, tarda unos minutos"
 cd "$APP/frontend"
 npm ci --no-audit --no-fund --loglevel=error </dev/null
 NODE_OPTIONS=--max-old-space-size=1536 npx ng build --configuration production </dev/null
@@ -141,37 +146,83 @@ cp -r dist/frontend/. "$WEB_ROOT/"
 rm -rf node_modules .angular
 npm cache clean --force >/dev/null 2>&1 || true
 
-log "8/8 nginx"
-cat > /etc/nginx/sites-available/fitpulse <<'NGINX'
-server {
-    listen 80 default_server;
-    listen [::]:80 default_server;
-    server_name _;
-    root /var/www/fitpulse;
-    index index.html;
-    client_max_body_size 50m;
+log "8/9 nginx"
+# Lo mismo para HTTP y HTTPS: la web y el reenvío de /api y /uploads a la API.
+mkdir -p /etc/nginx/snippets
+cat > /etc/nginx/snippets/fitpulse-app.conf <<'NGINX'
+root /var/www/fitpulse;
+index index.html;
+client_max_body_size 50m;
 
-    location /api/ {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_buffering off;          # Smart TV usa eventos en vivo (SSE)
-        proxy_read_timeout 1h;
-    }
-    location /uploads/ { proxy_pass http://127.0.0.1:3000; }
-
-    location = /index.html { add_header Cache-Control "no-cache"; }
-    location / { try_files $uri $uri/ /index.html; }
+location /api/ {
+    proxy_pass http://127.0.0.1:3000;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;          # Smart TV usa eventos en vivo (SSE)
+    proxy_read_timeout 1h;
 }
+location /uploads/ { proxy_pass http://127.0.0.1:3000; }
+
+# Let's Encrypt comprueba el dominio con un archivo en esta ruta.
+location /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
+
+# El service worker y el manifiesto no se guardan en caché: así la PWA se actualiza.
+location = /index.html { add_header Cache-Control "no-cache"; }
+location = /ngsw-worker.js { add_header Cache-Control "no-cache"; }
+location = /ngsw.json { add_header Cache-Control "no-cache"; }
+location = /manifest.webmanifest { add_header Cache-Control "no-cache"; }
+location / { try_files $uri $uri/ /index.html; }
 NGINX
-ln -sf /etc/nginx/sites-available/fitpulse /etc/nginx/sites-enabled/fitpulse
-rm -f /etc/nginx/sites-enabled/default
-nginx -t && systemctl reload nginx
+
+IP=$(curl -s -m 3 -H "X-aws-ec2-metadata-token: $(curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
+[ -n "$DOMAIN" ] || { [ -n "$IP" ] && DOMAIN="${IP//./-}.sslip.io"; }
+CERT_DIR="/etc/letsencrypt/live/${DOMAIN:-none}"
+
+write_nginx() {
+  {
+    echo "server {"
+    echo "    listen 80 default_server;"
+    echo "    listen [::]:80 default_server;"
+    if [ -n "$DOMAIN" ]; then echo "    server_name $DOMAIN _;"; else echo "    server_name _;"; fi
+    echo "    include snippets/fitpulse-app.conf;"
+    echo "}"
+    if [ -n "$DOMAIN" ] && [ -f "$CERT_DIR/fullchain.pem" ]; then
+      echo "server {"
+      echo "    listen 443 ssl http2;"
+      echo "    listen [::]:443 ssl http2;"
+      echo "    server_name $DOMAIN;"
+      echo "    ssl_certificate $CERT_DIR/fullchain.pem;"
+      echo "    ssl_certificate_key $CERT_DIR/privkey.pem;"
+      echo "    ssl_protocols TLSv1.2 TLSv1.3;"
+      echo "    include snippets/fitpulse-app.conf;"
+      echo "}"
+    fi
+  } > /etc/nginx/sites-available/fitpulse
+  ln -sf /etc/nginx/sites-available/fitpulse /etc/nginx/sites-enabled/fitpulse
+  rm -f /etc/nginx/sites-enabled/default
+  nginx -t && systemctl reload nginx
+}
+mkdir -p /var/www/letsencrypt
+write_nginx
+
+log "9/9 HTTPS (Let's Encrypt)"
+# La app móvil y el reloj siguen usando http://IP; la web queda en http y https.
+if [ "$HTTPS" = 1 ] && [ -n "$DOMAIN" ]; then
+  if certbot certonly --webroot -w /var/www/letsencrypt -d "$DOMAIN" \
+       --non-interactive --agree-tos --register-unsafely-without-email --keep-until-expiring \
+       --deploy-hook "systemctl reload nginx" </dev/null; then
+    write_nginx
+  else
+    echo "No se obtuvo el certificado. Revisa que el grupo de seguridad permita HTTP (80) y HTTPS (443) desde Internet."
+  fi
+else
+  echo "HTTPS desactivado (HTTPS=0 o sin dominio)."
+fi
 
 sleep 2
-IP=$(curl -s -m 3 -H "X-aws-ec2-metadata-token: $(curl -s -m 3 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/public-ipv4 || true)
 echo
 curl -s http://127.0.0.1/api/health && echo
 cat <<DONE
@@ -179,6 +230,7 @@ cat <<DONE
 ============================================================
  FitPulse quedó listo en AWS
    Web:    http://${IP:-IP-PUBLICA}/
+   PWA:    $( [ -f "$CERT_DIR/fullchain.pem" ] && echo "https://$DOMAIN/  (instalable y con modo sin conexión)" || echo "sin HTTPS: revisa el paso 9/9" )
    API:    http://${IP:-IP-PUBLICA}/api/health
    Demo:   ana@correo.com / fitpulse123
    Admin:  admin@fitpulse.com / $ADMIN_PASSWORD
