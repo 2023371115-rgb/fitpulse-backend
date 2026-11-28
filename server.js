@@ -21,20 +21,25 @@ const goalsRouter = require('./routes/goals');
 const sessionsRouter = require('./routes/sessions');
 const metricsRouter = require('./routes/metrics');
 const notificationsRouter = require('./routes/notifications');
+const ticketsRouter = require('./routes/tickets');
 
 const app = express();
+// Detrás de nginx: la IP real del cliente viene en X-Forwarded-For (1 proxy de confianza).
+// Sin esto todas las solicitudes parecen venir de 127.0.0.1 y el límite de intentos de login
+// (20 cada 15 min) se compartía entre TODOS los usuarios (defecto encontrado en la Práctica 12).
+app.set('trust proxy', 'loopback');
 app.use(cors());
 app.use(express.json({ limit: '3mb' }));
 
 const appVersion = {
   name: 'FitPulse Health Lab',
-  version: '1.1.0',
+  version: '1.2.0',
   stage: 'stable',
-  releasedAt: '2026-10-27',
+  releasedAt: '2026-11-06',
   services: {
-    frontend: 'Vercel',
-    backend: 'Render',
-    database: 'Aiven MySQL',
+    frontend: process.env.DEPLOY_FRONTEND || 'Vercel',
+    backend: process.env.DEPLOY_BACKEND || 'Render',
+    database: process.env.DEPLOY_DATABASE || 'Aiven MySQL',
     wearable: 'Flutter Wear OS'
   }
 };
@@ -55,6 +60,7 @@ const uploadLimiter = rateLimit({
   message: { error: 'Límite de subidas alcanzado. Espera un momento.' }
 });
 app.use('/api/auth', authLimiter);
+app.use('/api/workspaces/:workspaceId', require('./middleware/workspace').checkWorkspace);
 app.use('/api/workspaces/:workspaceId/files', uploadLimiter);
 
 // Design tokens — compartidos con Angular (CSS variables) y Flutter
@@ -106,6 +112,7 @@ app.get('/api/workspaces/:workspaceId/search', authMiddleware, async (req, res) 
 
 
 // Rutas
+app.use('/api', require('./services/searchCache').invalidateOnWrite);
 app.use('/api/workspaces/:workspaceId/files', authMiddleware, filesRouter);
 app.use('/api/search', searchRouter);
 app.use('/api/auth', authRouter);
@@ -117,6 +124,7 @@ app.use('/api/goals', goalsRouter);
 app.use('/api/sessions', sessionsRouter);
 app.use('/api/metrics', metricsRouter);
 app.use('/api/notifications', notificationsRouter);
+app.use('/api/tickets', ticketsRouter);
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Ruta no encontrada' }));
 // Errores no controlados (por ejemplo, JSON mal formado)

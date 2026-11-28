@@ -2,10 +2,11 @@ const express = require('express');
 const { v4: uuidv4 } = require('uuid');
 const { query } = require('../db');
 const authMiddleware = require('../middleware/auth');
+const { idempotent } = require('../middleware/idempotency');
 const { activeGoals, withProgress } = require('../services/goalProgress');
 const { notify } = require('../services/notify');
 const { tzOffset, parseDate } = require('../services/time');
-const { optNumber, optInt, optText, sendError, ValidationError } = require('../services/validate');
+const { optNumber, optInt, optText, sendError, ValidationError, intParam } = require('../services/validate');
 
 const router = express.Router();
 
@@ -87,7 +88,7 @@ router.get('/', authMiddleware, async (req, res) => {
     }
     const from = parseDate(req.query.from);
     if (from) { where.push('started_at >= ?'); params.push(from); }
-    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 200);
+    const limit = intParam(req.query.limit, 100, 1, 200);
 
     const result = await query(
       `SELECT ${FIELDS} FROM sessions WHERE ${where.join(' AND ')} ORDER BY started_at DESC LIMIT ${limit}`,
@@ -114,7 +115,7 @@ router.get('/:sessionId', authMiddleware, async (req, res) => {
 });
 
 // POST /api/sessions — registra una sesión de actividad
-router.post('/', authMiddleware, async (req, res) => {
+router.post('/', authMiddleware, idempotent, async (req, res) => {
   try {
     const b = req.body || {};
     const startedAt = parseDate(b.started_at);
