@@ -279,8 +279,11 @@ test('métricas y dispositivos', async t => {
     assert.equal(r.status, 200);
     assert.equal(r.body.days.length, 7);
     assert.equal(r.body.today.steps, 1500);
-    assert.equal(r.body.today.km, 15);
-    assert.equal(r.body.today.active_minutes, 50);
+    // 15 km y 50 min de la sesión + lo estimado de los 1,500 pasos del wearable
+    // (zancada de 0.75 m → 1.13 km, 100 pasos/min → 15 min, 0.035 kcal/paso → 53 kcal).
+    assert.equal(r.body.today.km, 16.13);
+    assert.equal(r.body.today.active_minutes, 65);
+    assert.equal(r.body.today.kcal, 453);
     assert.equal(r.body.today.heart_rate, 72);
     assert.equal(r.body.resting_hr.current, 61);
     assert.equal(r.body.by_type.cycling.minutes, 50);
