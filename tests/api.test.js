@@ -263,6 +263,9 @@ test('métricas y dispositivos', async t => {
     const n = await api('GET', '/api/notifications', { token });
     assert.ok(n.body.items.some(i => i.kind === 'battery'));
     assert.ok(n.body.items.some(i => i.kind === 'sync'));
+    // Tres sincronizaciones seguidas generan un solo aviso de "sincronizado" (máximo uno cada 30 min).
+    assert.equal(n.body.items.filter(i => i.kind === 'sync').length, 1);
+    assert.equal(n.body.items.filter(i => i.kind === 'battery').length, 1);
 
     assert.equal((await api('POST', `/api/devices/${deviceId}/metrics/user`, { token, body: { heart_rate: 999 } })).status, 400);
   });
@@ -285,6 +288,24 @@ test('métricas y dispositivos', async t => {
 
     const month = await api('GET', '/api/metrics/summary?range=month', { token });
     assert.equal(month.body.days.length, 30);
+  });
+
+  await t.test('los pasos de los sensores cumplen metas y el pulso alto avisa una vez', async () => {
+    // Hoy ya lleva 1,500 pasos del wearable; la meta se cumple al pasar de 1,600.
+    const g = await api('POST', '/api/goals', { token, body: { type: 'steps', target: 1600, period: 'daily', title: 'Meta de sensores' } });
+    assert.equal(g.status, 201);
+    const goalNotices = async () => (await api('GET', '/api/notifications', { token })).body.items
+      .filter(i => i.kind === 'goal' && i.body.includes('Meta de sensores'));
+
+    assert.equal((await api('POST', `/api/devices/${deviceId}/metrics/user`, { token, body: { steps: 60, battery: 80, notify: false } })).status, 201);
+    assert.equal((await goalNotices()).length, 0, 'todavía no llega a 1,600');
+
+    for (const hr of [180, 182]) {
+      assert.equal((await api('POST', `/api/devices/${deviceId}/metrics/user`, { token, body: { steps: 50, battery: 80, heart_rate: hr } })).status, 201);
+    }
+    assert.equal((await goalNotices()).length, 1, 'la meta se avisa una sola vez');
+    const items = (await api('GET', '/api/notifications', { token })).body.items;
+    assert.equal(items.filter(i => i.kind === 'heart').length, 1, 'pulso alto como mucho cada 30 min');
   });
 });
 

@@ -5,10 +5,10 @@ const { query } = require('../db');
 const verifyToken = require('../middleware/auth');
 const { setState } = require('../services/tvSync');
 const { ensurePairingColumns } = require('../services/deviceSchema');
-const { notify } = require('../services/notify');
+const { goalsBeforeReading, alertsAfterReading } = require('../services/readingAlerts');
+const { tzOffset } = require('../services/time');
 const { optInt, intParam } = require('../services/validate');
 
-const LOW_BATTERY = 20;
 
 /** Normaliza una lectura recibida del wearable o de la app. */
 function reading(body) {
@@ -205,6 +205,7 @@ router.post('/:deviceId/metrics/user', verifyToken, async (req, res) => {
     } catch (e) {
       return res.status(400).json({ error: e.message });
     }
+    const goalCheck = await goalsBeforeReading(req.user.id, tzOffset(req));
     await saveReading(req.params.deviceId, r);
 
     await query(
@@ -212,14 +213,9 @@ router.post('/:deviceId/metrics/user', verifyToken, async (req, res) => {
       ['linked', req.params.deviceId, req.user.id]
     );
 
-    const devName = (await query('SELECT name FROM devices WHERE id = ?', [req.params.deviceId])).rows[0]?.name || 'tu dispositivo';
-    if (req.body?.notify !== false) {
-      await notify(req.user.id, 'sync', 'Dispositivo sincronizado',
-        r.steps ? `Se recibieron ${r.steps.toLocaleString('en-US')} pasos nuevos desde ${devName}.` : `${devName} envió nuevas lecturas.`);
-    }
-    if (r.battery !== null && r.battery <= LOW_BATTERY) {
-      await notify(req.user.id, 'battery', 'Batería baja', `${devName} tiene ${r.battery}%. Cárgalo para no perder datos.`);
-    }
+    const devName = (await query('SELECT name FROM devices WHERE id = ?', [req.params.deviceId])).rows[0]?.name;
+    // Meta cumplida, ritmo alto, batería baja y "sincronizado" (este último como mucho cada 30 min).
+    await alertsAfterReading(req.user.id, devName, r, goalCheck, { syncNotice: req.body?.notify !== false });
 
     setState(req.user.id, {
       selectedCardId: 'heart',
@@ -241,7 +237,7 @@ router.post('/:deviceId/metrics', async (req, res) => {
     if (!bearerToken) return res.status(401).json({ error: 'Token de dispositivo requerido' });
 
     const deviceResult = await query(
-      'SELECT id, owner_id, status FROM devices WHERE id = ? AND token = ?',
+      'SELECT id, owner_id, status, name FROM devices WHERE id = ? AND token = ?',
       [req.params.deviceId, bearerToken]
     );
     if (deviceResult.rowCount === 0) {
@@ -257,7 +253,11 @@ router.post('/:deviceId/metrics', async (req, res) => {
     } catch (e) {
       return res.status(400).json({ error: e.message });
     }
+    const owner = deviceResult.rows[0].owner_id;
+    const goalCheck = await goalsBeforeReading(owner, tzOffset(req));
     await saveReading(req.params.deviceId, r);
+    // El reloj envía cada pocos segundos: sin aviso de "sincronizado", solo meta, pulso y batería.
+    await alertsAfterReading(owner, deviceResult.rows[0].name, r, goalCheck, { syncNotice: false });
 
     setState(deviceResult.rows[0].owner_id, {
       selectedCardId: 'heart',

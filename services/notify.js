@@ -15,4 +15,24 @@ async function notify(userId, kind, title, body) {
   }
 }
 
-module.exports = { notify };
+/**
+ * Igual que notify, pero no repite un aviso con el mismo tipo y título si ya se
+ * creó uno en los últimos `withinMinutes`. Evita llenar la bandeja (y la base de
+ * datos) cuando un dispositivo sincroniza cada pocos minutos.
+ */
+async function notifyOnce(userId, kind, title, body, withinMinutes) {
+  try {
+    const since = new Date(Date.now() - withinMinutes * 60_000);
+    const r = await query(
+      'SELECT id FROM notifications WHERE user_id = ? AND kind = ? AND title = ? AND created_at >= ? LIMIT 1',
+      [userId, kind, String(title).slice(0, 120), since]
+    );
+    if (r.rowCount > 0) return false;
+  } catch (err) {
+    console.warn('notifyOnce check skipped:', err.message);
+  }
+  await notify(userId, kind, title, body);
+  return true;
+}
+
+module.exports = { notify, notifyOnce };
