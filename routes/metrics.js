@@ -3,6 +3,7 @@ const { query } = require('../db');
 const authMiddleware = require('../middleware/auth');
 const { DAY_MS, tzOffset, startOfLocalDay, localDateKey } = require('../services/time');
 const { sendError } = require('../services/validate');
+const { stepFactors, estimate } = require('../services/stepEstimate');
 
 const router = express.Router();
 const TYPES = ['running', 'walking', 'cycling', 'gym', 'swimming', 'other'];
@@ -71,20 +72,16 @@ router.get('/summary', authMiddleware, async (req, res) => {
        GROUP BY day`,
       [shift, userId, from, to]
     );
-    // Los pasos de los sensores (teléfono o reloj) no traen distancia ni tiempo:
-    // se estiman con la zancada (41.5 % de la estatura, 0.75 m si no hay estatura),
-    // un ritmo de 100 pasos por minuto y 0.0005 kcal por paso y kg de peso (70 kg por defecto).
-    const prof = (await query('SELECT height_cm, weight_kg FROM users WHERE id = ?', [userId])).rows[0] || {};
-    const strideKm = (Number(prof.height_cm) > 0 ? Number(prof.height_cm) * 0.415 / 100 : 0.75) / 1000;
-    const kcalPerStep = (Number(prof.weight_kg) > 0 ? Number(prof.weight_kg) : 70) * 0.0005;
+    // Los pasos de los sensores no traen distancia ni tiempo: se estiman (services/stepEstimate.js).
+    const factors = await stepFactors(userId);
     for (const r of met.rows) {
       const row = byKey[r.day];
       if (!row) continue;
-      const steps = Number(r.steps);
-      row.steps += steps;
-      row.km += steps * strideKm;
-      row.minutes += Math.round(steps / 100);
-      row.kcal += Math.round(steps * kcalPerStep);
+      const e = estimate(Number(r.steps), factors);
+      row.steps += e.steps;
+      row.km += e.km;
+      row.minutes += e.minutes;
+      row.kcal += e.kcal;
     }
     for (const d of days) d.km = Math.round(d.km * 100) / 100;
 

@@ -5,7 +5,8 @@ const authMiddleware = require('../middleware/auth');
 const { idempotent } = require('../middleware/idempotency');
 const { activeGoals, withProgress } = require('../services/goalProgress');
 const { notify } = require('../services/notify');
-const { tzOffset, parseDate } = require('../services/time');
+const { DAY_MS, tzOffset, parseDate, startOfLocalDay } = require('../services/time');
+const { stepFactors, estimate } = require('../services/stepEstimate');
 const { optNumber, optInt, optText, sendError, ValidationError, intParam } = require('../services/validate');
 
 const router = express.Router();
@@ -46,30 +47,41 @@ function fmtDuration(sec) {
   return m ? `${h} h ${m} min` : `${h} h`;
 }
 
-// GET /api/sessions/summary — últimos 7 días (usado también por la web y la TV)
+// GET /api/sessions/summary — últimos 7 días locales (lo usan la web y la TV).
+// Suma las sesiones y los pasos de los sensores del teléfono o del reloj, con la
+// misma ventana y las mismas estimaciones que /api/metrics/summary de la app.
 router.get('/summary', authMiddleware, async (req, res) => {
   try {
-    const since = new Date(Date.now() - 7 * 86_400_000);
+    const userId = req.user.id;
+    const since = new Date(startOfLocalDay(new Date(), tzOffset(req)).getTime() - 6 * DAY_MS);
     const result = await query(
       `SELECT
          COUNT(*) AS total_sessions,
          COALESCE(SUM(steps), 0) AS total_steps,
          COALESCE(SUM(calories), 0) AS total_calories,
          COALESCE(SUM(distance_km), 0) AS total_km,
-         COALESCE(AVG(avg_heart_rate), 0) AS avg_heart_rate,
+         AVG(avg_heart_rate) AS avg_heart_rate,
          COALESCE(SUM(CASE WHEN ended_at IS NULL THEN 0 ELSE TIMESTAMPDIFF(MINUTE, started_at, ended_at) END), 0) AS total_minutes
        FROM sessions
        WHERE user_id = ? AND started_at >= ?`,
-      [req.user.id, since]
+      [userId, since]
     );
     const r = result.rows[0];
+    const sensors = (await query(
+      `SELECT COALESCE(SUM(m.steps), 0) AS steps, AVG(m.heart_rate) AS hr
+       FROM metrics m JOIN devices d ON d.id = m.device_id
+       WHERE d.owner_id = ? AND m.recorded_at >= ?`,
+      [userId, since]
+    )).rows[0];
+    const e = estimate(Number(sensors.steps), await stepFactors(userId));
+    const hr = r.avg_heart_rate != null ? Number(r.avg_heart_rate) : sensors.hr != null ? Number(sensors.hr) : 0;
     return res.json({
       total_sessions: Number(r.total_sessions),
-      total_steps: Number(r.total_steps),
-      total_calories: Number(r.total_calories),
-      total_km: Number(r.total_km),
-      avg_heart_rate: Math.round(Number(r.avg_heart_rate)),
-      total_minutes: Number(r.total_minutes),
+      total_steps: Number(r.total_steps) + e.steps,
+      total_calories: Math.round(Number(r.total_calories) + e.kcal),
+      total_km: Math.round((Number(r.total_km) + e.km) * 100) / 100,
+      avg_heart_rate: Math.round(hr),
+      total_minutes: Number(r.total_minutes) + e.minutes,
     });
   } catch (err) {
     return sendError(res, err, 'Error al obtener resumen', 'sessions summary error');
