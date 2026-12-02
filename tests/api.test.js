@@ -289,6 +289,15 @@ test('métricas y dispositivos', async t => {
     assert.equal(r.body.by_type.cycling.minutes, 50);
     assert.ok(r.body.hr_today.length >= 1);
 
+    // La web y la TV usan /api/sessions/summary: deben mostrar lo mismo que la app.
+    const web = await api('GET', '/api/sessions/summary', { token });
+    assert.equal(web.status, 200);
+    assert.equal(web.body.total_steps, r.body.totals.steps);
+    assert.equal(web.body.total_km, r.body.totals.km);
+    assert.equal(web.body.total_minutes, r.body.totals.minutes);
+    assert.equal(web.body.total_calories, r.body.totals.kcal);
+    assert.ok(web.body.total_steps >= 1500);
+
     const month = await api('GET', '/api/metrics/summary?range=month', { token });
     assert.equal(month.body.days.length, 30);
   });
